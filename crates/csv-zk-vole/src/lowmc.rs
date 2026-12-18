@@ -218,6 +218,48 @@ pub fn lowmc_hash_blocks_circuit(
     st
 }
 
+/// Fast Davies-Meyer chain hash over 32-byte blocks (`st = P(st ^ blk) ^ blk`, 600 ANDs/block).
+pub fn lowmc_dm_chain_native(domain: u64, blocks: &[[u8; 32]]) -> [u8; 32] {
+    let mut st = [0u8; 32];
+    st[16..24].copy_from_slice(&domain.to_le_bytes());
+    st = lowmc_perm256_native(&st);
+    for blk in blocks {
+        let mut x = [0u8; 32];
+        for i in 0..32 {
+            x[i] = st[i] ^ blk[i];
+        }
+        let p = lowmc_perm256_native(&x);
+        for i in 0..32 {
+            st[i] = p[i] ^ blk[i];
+        }
+    }
+    st
+}
+
+/// Circuit Davies-Meyer chain hash matching `lowmc_dm_chain_native` bit-for-bit.
+pub fn lowmc_dm_chain_circuit(
+    c: &mut Circuit,
+    domain: u64,
+    blocks: &[[Wire; 256]],
+) -> [Wire; 256] {
+    let mut init = [0u8; 32];
+    init[16..24].copy_from_slice(&domain.to_le_bytes());
+    let init_perm = lowmc_perm256_native(&init);
+    let mut st: [Wire; 256] =
+        std::array::from_fn(|bit| c.const_bit((init_perm[bit / 8] >> (bit % 8)) & 1));
+    for blk in blocks {
+        let mut x = [WIRE_ZERO; 256];
+        for i in 0..256 {
+            x[i] = c.xor(st[i], blk[i]);
+        }
+        let p = lowmc_perm256_circuit(c, &x);
+        for i in 0..256 {
+            st[i] = c.xor(p[i], blk[i]);
+        }
+    }
+    st
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

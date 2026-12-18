@@ -28,25 +28,42 @@ pub struct AndConstraint {
 #[derive(Clone, Debug)]
 pub struct Circuit {
     pub num_witness: usize,
+    pub num_public: usize,
     pub num_wires: usize,
     pub linear_ops: Vec<LinearOp>,
     pub and_constraints: Vec<AndConstraint>,
     pub witness_values: Vec<u8>,
     pub witness_wire_ids: Vec<usize>,
+    pub public_wire_ids: Vec<usize>,
     pub wire_values: Vec<u8>,
+    /// Maps `wire.0 -> Some(and_idx)` for AND output wires so `eval_wires` can evaluate in 1 pass.
+    pub wire_is_and_out: Vec<Option<(Wire, Wire)>>,
 }
 
 impl Circuit {
     pub fn new() -> Self {
         Self {
             num_witness: 0,
+            num_public: 0,
             num_wires: 2,
             linear_ops: Vec::new(),
             and_constraints: Vec::new(),
             witness_values: Vec::new(),
             witness_wire_ids: Vec::new(),
+            public_wire_ids: Vec::new(),
             wire_values: vec![0, 1],
+            wire_is_and_out: vec![None, None],
         }
+    }
+
+    pub fn alloc_public(&mut self) -> Wire {
+        let w = Wire(self.num_wires);
+        self.num_public += 1;
+        self.num_wires += 1;
+        self.public_wire_ids.push(w.0);
+        self.wire_values.push(0);
+        self.wire_is_and_out.push(None);
+        w
     }
 
     pub fn alloc_witness(&mut self, bit: u8) -> Wire {
@@ -57,6 +74,7 @@ impl Circuit {
         self.witness_values.push(b);
         self.witness_wire_ids.push(w.0);
         self.wire_values.push(b);
+        self.wire_is_and_out.push(None);
         w
     }
 
@@ -100,6 +118,7 @@ impl Circuit {
         self.num_wires += 1;
         let val = self.wire_values[a.0] ^ self.wire_values[b.0];
         self.wire_values.push(val);
+        self.wire_is_and_out.push(None);
         self.linear_ops.push(LinearOp::Xor { out, a, b });
         out
     }
@@ -120,8 +139,50 @@ impl Circuit {
         }
         let z_val = self.wire_values[x.0] & self.wire_values[y.0];
         let z = self.alloc_witness(z_val);
+        self.wire_is_and_out[z.0] = Some((x, y));
         self.and_constraints.push(AndConstraint { x, y, z });
         z
+    }
+
+    /// Evaluates a cached static circuit in topological order given primary witness bits
+    /// and public bits, returning `(witness_values, wire_values)`.
+    pub fn eval_cached(&self, primary_witness: &[u8], public_bits: &[u8]) -> (Vec<u8>, Vec<u8>) {
+        assert_eq!(public_bits.len(), self.num_public);
+        let mut wire_vals = vec![0u8; self.num_wires];
+        wire_vals[WIRE_ZERO.0] = 0;
+        wire_vals[WIRE_ONE.0] = 1;
+        for (i, &w_id) in self.public_wire_ids.iter().enumerate() {
+            wire_vals[w_id] = public_bits[i] & 1;
+        }
+        let mut p_idx = 0usize;
+        let mut wit_vals = vec![0u8; self.num_witness];
+        let mut lin_idx = 0usize;
+        let mut wit_idx = 0usize;
+        // Walk wires in creation order: each non-const wire is either public, primary witness,
+        // AND output, or XOR output.
+        for w_id in 2..self.num_wires {
+            if lin_idx < self.linear_ops.len() {
+                let LinearOp::Xor { out, a, b } = self.linear_ops[lin_idx];
+                if out.0 == w_id {
+                    wire_vals[w_id] = wire_vals[a.0] ^ wire_vals[b.0];
+                    lin_idx += 1;
+                    continue;
+                }
+            }
+            if wit_idx < self.num_witness && self.witness_wire_ids[wit_idx] == w_id {
+                let val = if let Some((x, y)) = self.wire_is_and_out[w_id] {
+                    wire_vals[x.0] & wire_vals[y.0]
+                } else {
+                    let v = primary_witness[p_idx] & 1;
+                    p_idx += 1;
+                    v
+                };
+                wire_vals[w_id] = val;
+                wit_vals[wit_idx] = val;
+                wit_idx += 1;
+            }
+        }
+        (wit_vals, wire_vals)
     }
 
     /// Note: `alloc_witness` must happen before `linear_ops` in the witness-indexed

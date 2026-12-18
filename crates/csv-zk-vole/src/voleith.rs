@@ -132,7 +132,6 @@ fn prg_expand_into(seed: &[u8; 16], out_bytes: &mut [u8]) {
 }
 
 fn build_ggm_tree(root: &[u8; 16]) -> Vec<[u8; 16]> {
-    // 1-indexed binary tree of size 2 * NUM_LEAVES = 512; leaves at 256..512.
     let mut tree = vec![[0u8; 16]; 2 * NUM_LEAVES];
     tree[1] = *root;
     for node in 1..NUM_LEAVES {
@@ -146,8 +145,8 @@ fn build_ggm_tree(root: &[u8; 16]) -> Vec<[u8; 16]> {
 fn open_ggm_path(tree: &[[u8; 16]], missing_leaf: u8) -> [[u8; 16]; TREE_DEPTH] {
     let mut path = [[0u8; 16]; TREE_DEPTH];
     let mut node = NUM_LEAVES + (missing_leaf as usize);
-    for d in 0..TREE_DEPTH {
-        path[d] = tree[node ^ 1];
+    for slot in &mut path {
+        *slot = tree[node ^ 1];
         node >>= 1;
     }
     path
@@ -156,8 +155,8 @@ fn open_ggm_path(tree: &[[u8; 16]], missing_leaf: u8) -> [[u8; 16]; TREE_DEPTH] 
 fn reconstruct_ggm_leaves(path: &[[u8; 16]; TREE_DEPTH], missing_leaf: u8) -> Vec<Option<[u8; 16]>> {
     let mut tree = vec![None; 2 * NUM_LEAVES];
     let mut missing_node = NUM_LEAVES + (missing_leaf as usize);
-    for d in 0..TREE_DEPTH {
-        tree[missing_node ^ 1] = Some(path[d]);
+    for &sib in path {
+        tree[missing_node ^ 1] = Some(sib);
         missing_node >>= 1;
     }
     for node in 1..NUM_LEAVES {
@@ -223,6 +222,7 @@ fn fs_gate_seed(chal: &[u8; TAU], h_com: &[u8; 32]) -> [u8; 32] {
     out
 }
 
+#[inline]
 fn next_chi(seed: &[u8; 32], idx: usize) -> Gf128 {
     let mut s = blake2b_simd::Params::new()
         .hash_length(16)
@@ -235,7 +235,7 @@ fn next_chi(seed: &[u8; 32], idx: usize) -> Gf128 {
 }
 
 #[inline]
-fn lift_planes_to_gf128(planes: &[[Vec<u8>; 8]; TAU], bit_idx: usize) -> Gf128 {
+fn lift_planes_to_gf128(planes: &[[Vec<u8>; 8]], bit_idx: usize) -> Gf128 {
     let byte_idx = bit_idx / 8;
     let bit_off = bit_idx % 8;
     let mut acc: u128 = 0;
@@ -249,17 +249,74 @@ fn lift_planes_to_gf128(planes: &[[Vec<u8>; 8]; TAU], bit_idx: usize) -> Gf128 {
     acc
 }
 
-/// Proves satisfiability of `circuit` in zero-knowledge using VOLEitH + QuickSilver.
+/// Proves satisfiability of `circuit` (evaluated on `witness_values` and `wire_values`).
 pub fn prove_circuit(circuit: &Circuit, ctx_bind: &[u8]) -> VoleProof {
+    prove_circuit_with_eval(
+        circuit,
+        &circuit.witness_values,
+        &circuit.wire_values,
+        ctx_bind,
+    )
+}
+
+/// Proves satisfiability of a cached `circuit` given pre-evaluated `(witness_values, wire_values)`.
+pub fn prove_circuit_with_eval(
+    circuit: &Circuit,
+    witness_values: &[u8],
+    wire_values: &[u8],
+    ctx_bind: &[u8],
+) -> VoleProof {
     let mut zk_rand = [0u8; 16];
     rand::rng().fill_bytes(&mut zk_rand);
-    let w_packed = pack_bits(&circuit.witness_values, &zk_rand);
+    let w_packed = pack_bits(witness_values, &zk_rand);
     let byte_len = w_packed.len();
 
+    let mut roots = [[0u8; 16]; TAU];
+    for r in &mut roots {
+        rand::rng().fill_bytes(r);
+    }
+
+    // Parallelize across all TAU = 16 repetitions
+    let rep_results: Vec<_> = std::thread::scope(|s| {
+        let handles: Vec<_> = (0..TAU)
+            .map(|rep| {
+                let root = roots[rep];
+                let w_ref = &w_packed;
+                s.spawn(move || {
+                    let tree = build_ggm_tree(&root);
+                    let mut coms = [[0u8; 16]; NUM_LEAVES];
+                    let mut u_rep = vec![0u8; byte_len];
+                    let mut planes: [Vec<u8>; 8] = std::array::from_fn(|_| vec![0u8; byte_len]);
+                    let mut prg_buf = vec![0u8; byte_len];
+                    for leaf in 0..NUM_LEAVES {
+                        let seed = &tree[NUM_LEAVES + leaf];
+                        coms[leaf] = leaf_commit(rep, leaf, seed);
+                        prg_expand_into(seed, &mut prg_buf);
+                        for (u, &p) in u_rep.iter_mut().zip(prg_buf.iter()) {
+                            *u ^= p;
+                        }
+                        for b in 0..8 {
+                            if ((leaf >> b) & 1) != 0 {
+                                for (vp, &p) in planes[b].iter_mut().zip(prg_buf.iter()) {
+                                    *vp ^= p;
+                                }
+                            }
+                        }
+                    }
+                    let mut delta = vec![0u8; byte_len];
+                    for i in 0..byte_len {
+                        delta[i] = w_ref[i] ^ u_rep[i];
+                    }
+                    (tree, coms, planes, delta)
+                })
+            })
+            .collect();
+        handles.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+
     let mut trees = Vec::with_capacity(TAU);
-    let mut coms = vec![[[0u8; 16]; NUM_LEAVES]; TAU];
-    let mut v_planes: [[Vec<u8>; 8]; TAU] =
-        std::array::from_fn(|_| std::array::from_fn(|_| vec![0u8; byte_len]));
+    let mut coms_all = Vec::with_capacity(TAU);
+    let mut v_planes: Vec<[Vec<u8>; 8]> = Vec::with_capacity(TAU);
     let mut deltas = Vec::with_capacity(TAU);
 
     let mut h_com_state = blake2b_simd::Params::new()
@@ -267,36 +324,16 @@ pub fn prove_circuit(circuit: &Circuit, ctx_bind: &[u8]) -> VoleProof {
         .personal(b"csv-vole-hcom-1\0")
         .to_state();
 
-    let mut prg_buf = vec![0u8; byte_len];
-    for rep in 0..TAU {
-        let mut root = [0u8; 16];
-        rand::rng().fill_bytes(&mut root);
-        let tree = build_ggm_tree(&root);
-        let mut u_rep = vec![0u8; byte_len];
-        for leaf in 0..NUM_LEAVES {
-            let seed = &tree[NUM_LEAVES + leaf];
-            let com = leaf_commit(rep, leaf, seed);
-            coms[rep][leaf] = com;
-            h_com_state.update(&com);
-            prg_expand_into(seed, &mut prg_buf);
-            for (u, &p) in u_rep.iter_mut().zip(prg_buf.iter()) {
-                *u ^= p;
-            }
-            for b in 0..8 {
-                if ((leaf >> b) & 1) != 0 {
-                    for (vp, &p) in v_planes[rep][b].iter_mut().zip(prg_buf.iter()) {
-                        *vp ^= p;
-                    }
-                }
-            }
+    for (tree, coms, planes, delta) in rep_results {
+        for c in &coms {
+            h_com_state.update(c);
         }
-        let mut delta = vec![0u8; byte_len];
-        for i in 0..byte_len {
-            delta[i] = w_packed[i] ^ u_rep[i];
-        }
-        deltas.push(delta);
         trees.push(tree);
+        coms_all.push(coms);
+        v_planes.push(planes);
+        deltas.push(delta);
     }
+
     let mut h_com = [0u8; 32];
     h_com.copy_from_slice(h_com_state.finalize().as_bytes());
 
@@ -308,10 +345,10 @@ pub fn prove_circuit(circuit: &Circuit, ctx_bind: &[u8]) -> VoleProof {
     for rep in 0..TAU {
         let m = chal[rep];
         sibling_paths.push(open_ggm_path(&trees[rep], m));
-        missing_coms.push(coms[rep][m as usize]);
+        missing_coms.push(coms_all[rep][m as usize]);
     }
 
-    // Populate wire VOLE masks V[wire]
+    // Populate wire VOLE masks V[wire] (public wires remain 0)
     let mut v_wires = vec![0u128; circuit.num_wires];
     for (w_idx, &wire_id) in circuit.witness_wire_ids.iter().enumerate() {
         v_wires[wire_id] = lift_planes_to_gf128(&v_planes, w_idx);
@@ -328,8 +365,8 @@ pub fn prove_circuit(circuit: &Circuit, ctx_bind: &[u8]) -> VoleProof {
         let vx = v_wires[ac.x.0];
         let vy = v_wires[ac.y.0];
         let vz = v_wires[ac.z.0];
-        let x = circuit.wire_values[ac.x.0];
-        let y = circuit.wire_values[ac.y.0];
+        let x = wire_values[ac.x.0];
+        let y = wire_values[ac.y.0];
         let g_a0 = gf128_mul(vx, vy);
         let mut g_a1 = vz;
         if x != 0 {
@@ -343,7 +380,6 @@ pub fn prove_circuit(circuit: &Circuit, ctx_bind: &[u8]) -> VoleProof {
         a1 ^= gf128_mul(chi, g_a1);
     }
 
-    // Mask (a0, a1) with the 128 ZK mask bits
     let mut u_mask: Gf128 = 0;
     let mut v_mask: Gf128 = 0;
     let off = circuit.num_witness;
@@ -366,8 +402,21 @@ pub fn prove_circuit(circuit: &Circuit, ctx_bind: &[u8]) -> VoleProof {
     }
 }
 
-/// Verifies a VOLEitH + QuickSilver proof against `circuit` (ignoring `circuit.witness_values`).
+/// Verifies a VOLEitH + QuickSilver proof against `circuit` (no public wires).
 pub fn verify_circuit(circuit: &Circuit, proof: &VoleProof, ctx_bind: &[u8]) -> Result<(), &'static str> {
+    verify_circuit_with_publics(circuit, &[], proof, ctx_bind)
+}
+
+/// Verifies a VOLEitH + QuickSilver proof against a cached `circuit` with `public_bits`.
+pub fn verify_circuit_with_publics(
+    circuit: &Circuit,
+    public_bits: &[u8],
+    proof: &VoleProof,
+    ctx_bind: &[u8],
+) -> Result<(), &'static str> {
+    if public_bits.len() != circuit.num_public {
+        return Err("public_bits length mismatch");
+    }
     let total_bits = circuit.num_witness + ZK_MASK_BITS;
     let byte_len = total_bits.div_ceil(8);
     if proof.deltas.len() != TAU
@@ -381,43 +430,65 @@ pub fn verify_circuit(circuit: &Circuit, proof: &VoleProof, ctx_bind: &[u8]) -> 
     let chal = fs_challenges(&proof.h_com, &proof.deltas, ctx_bind);
     let gate_seed = fs_gate_seed(&chal, &proof.h_com);
 
-    let mut q_planes: [[Vec<u8>; 8]; TAU] =
-        std::array::from_fn(|_| std::array::from_fn(|_| vec![0u8; byte_len]));
+    // Parallelize GGM leaf reconstruction & PRG expansion across all TAU = 16 repetitions
+    let rep_results: Vec<Result<([Vec<u8>; 8], Vec<[u8; 16]>), &'static str>> =
+        std::thread::scope(|s| {
+            let handles: Vec<_> = (0..TAU)
+                .map(|rep| {
+                    let m = chal[rep];
+                    let path = &proof.sibling_paths[rep];
+                    let missing_com = proof.missing_coms[rep];
+                    let delta_rep = &proof.deltas[rep];
+                    s.spawn(move || {
+                        let leaves = reconstruct_ggm_leaves(path, m);
+                        let mut planes: [Vec<u8>; 8] = std::array::from_fn(|_| vec![0u8; byte_len]);
+                        let mut coms = vec![[0u8; 16]; NUM_LEAVES];
+                        let mut prg_buf = vec![0u8; byte_len];
+                        for leaf in 0..NUM_LEAVES {
+                            if leaf == m as usize {
+                                coms[leaf] = missing_com;
+                                continue;
+                            }
+                            let seed = leaves[leaf].ok_or("missing GGM leaf")?;
+                            coms[leaf] = leaf_commit(rep, leaf, &seed);
+                            prg_expand_into(&seed, &mut prg_buf);
+                            let k = (leaf as u8) ^ m;
+                            for b in 0..8 {
+                                if ((k >> b) & 1) != 0 {
+                                    for (qp, &p) in planes[b].iter_mut().zip(prg_buf.iter()) {
+                                        *qp ^= p;
+                                    }
+                                }
+                            }
+                        }
+                        for b in 0..8 {
+                            if ((m >> b) & 1) != 0 {
+                                for (qp, &d) in planes[b].iter_mut().zip(delta_rep.iter()) {
+                                    *qp ^= d;
+                                }
+                            }
+                        }
+                        Ok((planes, coms))
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+
+    let mut q_planes: Vec<[Vec<u8>; 8]> = Vec::with_capacity(TAU);
     let mut h_com_state = blake2b_simd::Params::new()
         .hash_length(32)
         .personal(b"csv-vole-hcom-1\0")
         .to_state();
 
-    let mut prg_buf = vec![0u8; byte_len];
-    for rep in 0..TAU {
-        let m = chal[rep];
-        let leaves = reconstruct_ggm_leaves(&proof.sibling_paths[rep], m);
-        for leaf in 0..NUM_LEAVES {
-            if leaf == m as usize {
-                h_com_state.update(&proof.missing_coms[rep]);
-                continue;
-            }
-            let seed = leaves[leaf].ok_or("missing GGM leaf")?;
-            let com = leaf_commit(rep, leaf, &seed);
-            h_com_state.update(&com);
-            prg_expand_into(&seed, &mut prg_buf);
-            let k = (leaf as u8) ^ m;
-            for b in 0..8 {
-                if ((k >> b) & 1) != 0 {
-                    for (qp, &p) in q_planes[rep][b].iter_mut().zip(prg_buf.iter()) {
-                        *qp ^= p;
-                    }
-                }
-            }
+    for res in rep_results {
+        let (planes, coms) = res?;
+        for c in &coms {
+            h_com_state.update(c);
         }
-        for b in 0..8 {
-            if ((m >> b) & 1) != 0 {
-                for (qp, &d) in q_planes[rep][b].iter_mut().zip(proof.deltas[rep].iter()) {
-                    *qp ^= d;
-                }
-            }
-        }
+        q_planes.push(planes);
     }
+
     let mut expected_h_com = [0u8; 32];
     expected_h_com.copy_from_slice(h_com_state.finalize().as_bytes());
     if expected_h_com != proof.h_com {
@@ -432,6 +503,11 @@ pub fn verify_circuit(circuit: &Circuit, proof: &VoleProof, ctx_bind: &[u8]) -> 
     let mut q_wires = vec![0u128; circuit.num_wires];
     q_wires[WIRE_ZERO.0] = 0;
     q_wires[WIRE_ONE.0] = delta_full;
+    for (i, &w_id) in circuit.public_wire_ids.iter().enumerate() {
+        if (public_bits[i] & 1) != 0 {
+            q_wires[w_id] = delta_full;
+        }
+    }
     for (w_idx, &wire_id) in circuit.witness_wire_ids.iter().enumerate() {
         q_wires[wire_id] = lift_planes_to_gf128(&q_planes, w_idx);
     }
@@ -486,7 +562,6 @@ mod tests {
         verify_circuit(&c, &proof, b"test-ctx").unwrap();
         assert!(verify_circuit(&c, &proof, b"wrong-ctx").is_err());
 
-        // Bad witness must fail verification
         let mut bad = Circuit::new();
         let ba = bad.alloc_witness_u64_le(701);
         let bb = bad.alloc_witness_u64_le(290);
