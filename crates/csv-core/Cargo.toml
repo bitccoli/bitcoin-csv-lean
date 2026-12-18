@@ -1,0 +1,18 @@
+[package]
+name = "csv-core"
+edition.workspace = true
+license.workspace = true
+version.workspace = true
+
+[features]
+default = ["ml-kem"]
+ml-kem = ["dep:ml-kem"]
+
+[dependencies]
+bitcoin = "0.32"
+blake2b_simd = "1"
+chacha20poly1305 = "0.10"
+ml-kem = { version = "0.3.4", features = ["zeroize", "getrandom"], optional = true }
+rand.workspace = true
+slh-dsa = "0.2.0"
+thiserror.workspace = true

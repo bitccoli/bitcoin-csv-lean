@@ -1,0 +1,26 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/csv-core",
+]
+
+[workspace.package]
+edition = "2021"
+license = "MIT OR Apache-2.0"
+version = "0.1.0"
+
+[workspace.dependencies]
+rand = "0.10"
+thiserror = "2"
+
+[profile.test]
+opt-level = 3
+debug = 0
+incremental = false
+
+[profile.dev]
+debug = 0
+incremental = false
+
+[profile.release]
+debug = 0
