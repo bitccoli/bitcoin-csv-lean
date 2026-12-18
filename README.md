@@ -11,7 +11,7 @@
   crates/csv-core  (byte-for-byte identical with bitcoin-csv-plonky3)
   ─────────────────────────────────────────────────────────────────────────────
   crates/csv-pcc           In-process Lean 4 kernel (nanoda_lib) PCC verifier
-  crates/csv-zk-vole       LowMC-256 + QuickSilver VOLEitH shielded spend (~92 KB)
+  crates/csv-zk-vole       LowMC-256 + QuickSilver VOLEitH shielded spend (~54 KB)
   formal/                  Lean 4.14.0 protocol specs & exported .ndjson.gz certs
 ```
 
