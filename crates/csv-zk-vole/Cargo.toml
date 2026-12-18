@@ -4,6 +4,10 @@ edition.workspace = true
 license.workspace = true
 version.workspace = true
 
+[features]
+default = ["ml-kem"]
+ml-kem = ["csv-core/ml-kem"]
+
 [dependencies]
 blake2b_simd = "1"
 csv-core = { path = "../csv-core", default-features = false }
@@ -11,3 +15,6 @@ csv-pcc = { path = "../csv-pcc" }
 rand.workspace = true
 sha2 = "0.11"
 thiserror.workspace = true
+
+[dev-dependencies]
+bitcoin = "0.32"
