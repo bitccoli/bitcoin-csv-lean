@@ -1,0 +1,13 @@
+[package]
+name = "csv-zk-vole"
+edition.workspace = true
+license.workspace = true
+version.workspace = true
+
+[dependencies]
+blake2b_simd = "1"
+csv-core = { path = "../csv-core", default-features = false }
+csv-pcc = { path = "../csv-pcc" }
+rand.workspace = true
+sha2 = "0.11"
+thiserror.workspace = true

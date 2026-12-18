@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/csv-core",
     "crates/csv-pcc",
+    "crates/csv-zk-vole",
 ]
 
 [workspace.package]
