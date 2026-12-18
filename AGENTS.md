@@ -1,6 +1,6 @@
 # AGENTS.md — Guidance for AI Agents
 
-This repository (`bitcoin-csv-lean`) is paired with its sibling repository [`bitcoin-csv-plonky3`](../bitcoin-csv-plonky3). Together they compare two post-quantum engines over an **identical Bitcoin Client-Side Validation (CSV) core**.
+This repository (`bitcoin-csv-lean`) is paired with its sibling repository [`bitccoli/bitcoin-csv-plonky3`](https://github.com/bitccoli/bitcoin-csv-plonky3) (cloned locally at `../bitcoin-csv-plonky3`). Together they compare two post-quantum engines over an **identical Bitcoin Client-Side Validation (CSV) core**.
 
 ## 1. Strict Boundary Rules (Do Not Cross-Contaminate)
 
